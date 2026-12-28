@@ -2,12 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile, readdir, mkdir, writeFile, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { PDFDocument } from 'pdf-lib';
 import { parseTracker, parseDescription, queue, stillCurrent, listingKey } from '../src/queue.js';
 import { config, saveJson } from '../src/config.js';
 import { openSource, driveSource } from '../src/source.js';
 import { preview, application } from '../src/worker.js';
 import { active, claim, records, resolveReview, submitting } from '../src/records.js';
-import { fixture, header, folder, row, listing } from './fixture.js';
+import { fixture, header, folder, row, listing, answers } from './fixture.js';
 
 test('parse quoted commas, whitespace, line breaks, BOM and custom statuses', () => {
   const rows = parseTracker('\ufeff' + header + '"Example, LLC","Cashier\nClerk",old,, Not applied \r\n');
@@ -69,19 +70,29 @@ test('missing or invalid project résumé leaves no job claim', async t => {
 
 test('exclusive claim, one submit, replay suppression and dated archives', async t => {
   const cfg = await fixture(t);
-  const browser = async ({ beforeSubmit, resume }) => {
+  let launches = 0;
+  const runner = async (runnerCfg, input) => {
+    launches++;
+    assert.equal(runnerCfg, cfg);
     assert.equal((await application(cfg)).outcome, 'busy');
-    assert.deepEqual(resume, await readFile(cfg.resume));
-    assert.equal(await beforeSubmit(), true);
     assert.equal((await active(cfg.jobs)).phase, 'submitting');
-    assert.equal(await beforeSubmit(), false);
+    assert.equal(input.job.company, 'Fiction Foods');
+    assert.equal(input.job.role, 'Cashier');
+    assert.deepEqual(input.answers, answers);
+    assert.equal(input.resume, cfg.resume);
+    assert.equal(input.coverLetter, null);
     return { outcome: 'done', confirmation:'Application received' };
   };
-  assert.equal((await application(cfg, { browser })).outcome, 'done');
-  assert.equal((await application(cfg, { browser })).outcome, 'idle');
-  assert.equal((await records(cfg.jobs)).length, 1);
+  assert.equal((await application(cfg, { runner })).outcome, 'done');
+  assert.equal(launches, 1);
+  assert.equal((await application(cfg, { runner })).outcome, 'idle');
+  assert.equal(launches, 1);
+  const archived = await records(cfg.jobs);
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].outcome, 'done');
+  assert.equal(archived[0].confirmation, 'Application received');
   assert.equal(await active(cfg.jobs), null);
-  await assert.rejects(resolveReview(cfg.jobs, (await records(cfg.jobs))[0].attempt, false), /confirmed/);
+  await assert.rejects(resolveReview(cfg.jobs, archived[0].attempt, false), /confirmed/);
   assert.equal(await readFile(join(cfg.dir, 'jobs.csv'),'utf8'), header + row);
 });
 
@@ -96,12 +107,125 @@ test('a changed listing, row, or résumé prevents submission', async t => {
   await writeFile(join(cfg.dir, 'jobs.csv'), header + row);
   await writeFile(join(cfg.dir, folder, 'job_description.md'), listing.replace('/99', '/98'));
   assert.equal(await stillCurrent(source, job), false);
-  const result = await application(cfg, { browser: async ({ beforeSubmit }) => {
-    await writeFile(cfg.resume, 'changed');
-    assert.equal(await beforeSubmit(), false);
-    return { outcome: 'needs-review' };
-  }});
+
+  const changes = [
+    ['tracker', async c => writeFile(join(c.dir, 'jobs.csv'), header + row.replace('Not applied', 'Applied'))],
+    ['listing', async c => writeFile(join(c.dir, folder, 'job_description.md'), listing.replace('/99', '/98'))],
+  ];
+  for (const [name, mutate] of changes) {
+    const current = await fixture(t);
+    const base = await openSource(current);
+    let loads = 0;
+    const changing = {
+      label: base.label,
+      description: folder => base.description(folder),
+      letter: folder => base.letter(folder),
+      async load() {
+        loads++;
+        if (loads === 2) await mutate(current);
+        return base.load();
+      },
+    };
+    let launched = false;
+    const result = await application(current, {
+      source: changing,
+      runner: () => {
+        launched = true;
+        assert.fail(name + ' change should prevent submission');
+      },
+    });
+    assert.equal(launched, false, name);
+    assert.equal(result.outcome, 'needs-review', name);
+    assert.equal(await active(current.jobs), null, name);
+    const archived = await records(current.jobs);
+    assert.equal(archived.length, 1, name);
+    assert.equal(archived[0].outcome, 'needs-review', name);
+  }
+
+  const resumeCfg = await fixture(t);
+  await writeFile(resumeCfg.resume, 'changed');
+  let launched = false;
+  await assert.rejects(application(resumeCfg, {
+    runner: () => { launched = true; assert.fail('changed résumé should prevent submission'); },
+  }), /No job claimed/);
+  assert.equal(launched, false);
+  assert.equal(await active(resumeCfg.jobs), null);
+});
+
+test('runner error after submitting is archived for review without retry', async t => {
+  const cfg = await fixture(t);
+  const letter = await readFile(cfg.resume);
+  await writeFile(join(cfg.dir, folder, 'Fiction Resume Cover Letter.pdf'), letter);
+  let staged;
+  const result = await application(cfg, {
+    runner: async (_cfg, input) => {
+      staged = input.coverLetter;
+      assert.ok(staged);
+      assert.equal((await active(cfg.jobs)).phase, 'submitting');
+      throw Error('Codex timed out');
+    },
+  });
   assert.equal(result.outcome, 'needs-review');
+  assert.match(result.nextAction, /portal|email/i);
+  assert.ok(staged);
+  await assert.rejects(readFile(staged), { code: 'ENOENT' });
+  assert.equal(await active(cfg.jobs), null);
+  const archived = await records(cfg.jobs);
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].outcome, 'needs-review');
+  assert.equal((await application(cfg, {
+    runner: () => assert.fail('an uncertain submission must not retry'),
+  })).outcome, 'idle');
+});
+
+test('cover letter is staged for the runner and cleaned up afterwards', async t => {
+  const cfg = await fixture(t);
+  const pdf = await PDFDocument.create();
+  pdf.addPage().drawText('Fictional cover letter');
+  const letter = Buffer.from(await pdf.save());
+  await writeFile(join(cfg.dir, folder, 'Fiction Resume Cover Letter.pdf'), letter);
+  let staged;
+  const result = await application(cfg, {
+    runner: async (_cfg, input) => {
+      staged = input.coverLetter;
+      assert.equal(staged, join(cfg.privateDir, 'cover-letters', input.job.attempt + '.pdf'));
+      assert.deepEqual(await readFile(staged), letter);
+      assert.equal((await active(cfg.jobs)).phase, 'submitting');
+      return { outcome: 'done', confirmation:'Application received' };
+    },
+  });
+  assert.equal(result.outcome, 'done');
+  assert.ok(staged);
+  await assert.rejects(readFile(staged), { code: 'ENOENT' });
+});
+
+test('no cover letter passes null to the runner', async t => {
+  const cfg = await fixture(t);
+  let seen = 'unset';
+  const result = await application(cfg, {
+    runner: async (_cfg, input) => {
+      seen = input.coverLetter;
+      return { outcome: 'done', confirmation:'Application received' };
+    },
+  });
+  assert.equal(result.outcome, 'done');
+  assert.equal(seen, null);
+});
+
+test('runner failure outcome is archived as failed', async t => {
+  const cfg = await fixture(t);
+  const result = await application(cfg, {
+    runner: async () => {
+      assert.equal((await active(cfg.jobs)).phase, 'submitting');
+      return { outcome: 'failed', reason:'Posting closed' };
+    },
+  });
+  assert.equal(result.outcome, 'failed');
+  assert.equal(await active(cfg.jobs), null);
+  const archived = await records(cfg.jobs);
+  assert.equal(archived.length, 1);
+  assert.equal(archived[0].outcome, 'failed');
+  assert.equal(archived[0].reason, 'Posting closed');
 });
 
 test('interruption after submitting is archived once, no silent retry', async t => {
@@ -109,10 +233,16 @@ test('interruption after submitting is archived once, no silent retry', async t 
   const job = (await preview(cfg)).next.job;
   const started = await claim(cfg.jobs, job);
   await submitting(cfg.jobs, started);
-  assert.equal((await application(cfg)).outcome, 'needs-review');
-  assert.equal((await application(cfg)).outcome, 'idle');
+  assert.equal((await application(cfg, {
+    runner: () => assert.fail('interrupted submission must not launch a runner'),
+  })).outcome, 'needs-review');
+  assert.equal((await application(cfg, { runner: () => assert.fail('must stay idle') })).outcome, 'idle');
   await saveJson(join(cfg.jobs, 'in-progress.json'), started);
-  assert.equal((await application(cfg)).outcome, 'recovered');
+  let recoveredLaunch = false;
+  assert.equal((await application(cfg, {
+    runner: () => { recoveredLaunch = true; assert.fail('recovered claim must not launch a runner'); },
+  })).outcome, 'recovered');
+  assert.equal(recoveredLaunch, false);
   assert.equal((await records(cfg.jobs)).length, 1);
   await resolveReview(cfg.jobs, started.attempt, true);
   assert.equal((await preview(cfg)).next, null);
@@ -122,12 +252,16 @@ test('interruption after submitting is archived once, no silent retry', async t 
 test('missing link is recorded, other jobs proceed, manual reopen works', async t => {
   const cfg = await fixture(t);
   await writeFile(join(cfg.dir, 'jobs.csv'), header + 'X,Y,2026-12-25_missing,,Not applied\n' + row);
-  const result = await application(cfg, { browser: () => assert.fail('should not launch') });
+  let launches = 0;
+  const runner = () => { launches++; assert.fail('should not launch'); };
+  const result = await application(cfg, { runner });
+  assert.equal(launches, 0);
   assert.equal(result.outcome, 'needs-review');
   assert.equal((await preview(cfg)).next.job.folder, folder);
   await resolveReview(cfg.jobs, result.attempt, false);
   assert.equal((await preview(cfg)).next.job.company, 'X');
-  assert.equal((await application(cfg)).outcome, 'needs-review');
+  assert.equal((await application(cfg, { runner })).outcome, 'needs-review');
+  assert.equal(launches, 0);
   assert.equal((await records(cfg.jobs)).length, 2);
 });
 
