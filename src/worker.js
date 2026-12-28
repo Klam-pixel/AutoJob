@@ -1,10 +1,13 @@
-import { execFileSync } from 'node:child_process';
-import { readFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { jsonFile } from './config.js';
 import { queue, stillCurrent } from './queue.js';
 import { active, records, exclusive, claim, submitting, finish, reconcile } from './records.js';
-import { applyBrowser, readResume } from './browser.js';
+import { readResume } from './browser.js';
 import { openSource } from './source.js';
+import { applyWithCodex, checkCodex } from './codex.js';
+
+export { checkCodex };
 
 export async function preview(cfg) {
   const source = await openSource(cfg);
@@ -12,14 +15,6 @@ export async function preview(cfg) {
   const current = await active(cfg.jobs);
   if (current) history.push(current);
   return queue(source, history);
-}
-
-export function checkCodex(cfg) {
-  try {
-    execFileSync(cfg.codex, ['login', 'status'], { timeout: 15000, stdio: 'pipe' });
-  } catch {
-    throw Error('Codex CLI unavailable or signed out. Check CODEX_BIN and codex login status.');
-  }
 }
 
 export async function application(cfg, options = {}) {
@@ -39,35 +34,60 @@ export async function application(cfg, options = {}) {
           !Object.values(answers).some(v => typeof v === 'string' && v.trim())) {
         throw Error('Add your saved answers to .autojob/answers.json before applying. No job claimed.');
       }
-      if (!options.browser) checkCodex(cfg);
+      if (!options.runner) checkCodex(cfg);
     }
     const job = await claim(cfg.jobs, next.job);
     if (next.status === 'needs-review') {
       return finish(cfg.jobs, job, { outcome: 'needs-review', reason: next.reason,
         nextAction: 'Verify the tracker and supply a unique job folder and listing link.' });
     }
-    let attempted = false;
+    let coverLetter = null;
+    let started = false;
     let result;
     try {
-      const browser = options.browser ?? applyBrowser;
-      result = await browser({
-        cfg, job, answers, resume,
-        loadLetter: () => source.letter({ id: job.id, name: job.folder }),
-        beforeSubmit: async () => {
-          if (attempted || !await stillCurrent(source, job)) return false;
-          if (!resume.equals(await readFile(cfg.resume))) return false;
+      if (!await stillCurrent(source, job)) {
+        result = {
+          outcome: 'needs-review',
+          reason: 'Tracker or listing changed before submission.',
+          nextAction: 'Check the tracker row and listing, then reopen the job if it is still correct.',
+        };
+      } else {
+        let letter;
+        try {
+          letter = await source.letter({ id: job.id, name: job.folder });
+        } catch {
+          result = {
+            outcome: 'needs-review',
+            reason: 'Could not read the job cover letter.',
+            nextAction: 'Check the job folder and Drive access, then reopen the job.',
+          };
+        }
+        if (!result && Buffer.isBuffer(letter) && letter.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
+          const dir = resolve(cfg.privateDir, 'cover-letters');
+          await mkdir(dir, { recursive: true, mode: 0o700 });
+          const path = resolve(dir, `${job.attempt}.pdf`);
+          await writeFile(path, letter, { flag: 'wx', mode: 0o600 });
+          coverLetter = path;
+        }
+        if (!result) {
           await submitting(cfg.jobs, job);
-          attempted = true;
-          return true;
-        },
-      });
+          started = true;
+          const runner = options.runner ?? applyWithCodex;
+          result = await runner(cfg, { job, answers, resume: cfg.resume, coverLetter });
+        }
+      }
     } catch (error) {
-      const reason = attempted ? 'Submission not confirmed. It may have gone through.'
-        : error.message.startsWith('Codex could not') ? error.message
-        : 'Could not safely complete the form (' + error.name + ').';
-      result = { outcome: 'needs-review', reason,
-        nextAction: attempted ? 'Check the employer portal or confirmation email before any retry.'
-          : 'Inspect the listing and application manually.' };
+      const reason = error?.message?.startsWith('Codex could not') ? error.message
+        : `Could not safely complete the application (${error?.name}).`;
+      result = {
+        outcome: 'needs-review',
+        reason,
+        nextAction: started
+          ? 'Check the employer portal or confirmation email before any retry.'
+          : 'Inspect the listing and application manually.',
+      };
+    } finally {
+      if (coverLetter) await rm(coverLetter, { force: true });
     }
     return finish(cfg.jobs, job, result);
   });

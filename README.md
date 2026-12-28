@@ -1,9 +1,11 @@
 # AutoJob
 
 AutoJob reads the `jobs.csv` tracker maintained by your existing search engine.
-It can handle one application at a time in a visible Playwright browser on
-your Mac. Every résumé upload uses the unchanged `Kyle Meister Resume.pdf`
-beside this README. The worker never downloads résumés from Google Drive.
+It can handle one application at a time in a visible Chromium window on your
+Mac. The worker hands browser control to Codex through Playwright MCP, using a
+dedicated persistent profile at `.autojob/browser`. Every résumé upload uses
+the unchanged `Kyle Meister Resume.pdf` beside this README. The worker never
+downloads résumés from Google Drive.
 
 ## Environment settings
 
@@ -98,10 +100,10 @@ Leave uncertain answers out. This fictional example shows the format.
 }
 ```
 
-Codex receives the job details, visible page text, field descriptions, and
-answer **keys**. The worker fills the corresponding values locally. Site
-text can include information already displayed by the site. A live run may
-share information with the employer as soon as fields are filled.
+Codex receives the job details and the saved answers so it can type those
+values into the form through Playwright MCP. The model sees the answer values,
+and a live page can display them to the employer as soon as fields are filled.
+Leave uncertain answers out.
 
 ## Run applications
 
@@ -117,16 +119,20 @@ answers first. No schedule is enabled by installing dependencies.
 | `./run-apply-to-jobs.sh --mark-done ATTEMPT_ID` | Record a submission you confirmed yourself. |
 | `./run-apply-to-jobs.sh --reopen ATTEMPT_ID` | Allow another attempt after you verified there was no submission. |
 
-Stop a foreground timer with **Ctrl-C**. A run interrupted around the submit
-click goes to review on the next application run.
+Stop a foreground timer with **Ctrl-C**. The worker records `submitting`
+before launching Codex. If a run is interrupted or returns an ambiguous
+result, the attempt goes to `needs-review` and is never retried automatically.
 
 ### When you need to step in
 
-The worker supports matching HTTPS listings and standard single-page
-applications with a same-origin POST form. It follows direct application
-links. It stops for sign-in, human verification, site restrictions, missing
-answers, unsupported forms, or an uncertain result. Each review item is
-skipped on later runs so other jobs can proceed.
+Codex follows direct application links and works through standard multi-step
+application forms via Playwright MCP. Only the project résumé and an optional
+cover letter from the job folder are provided for upload. Codex stops for
+sign-in, human verification, site restrictions, missing answers, assessments,
+payment, account creation, unsupported flows, or an uncertain result. Each
+review item is skipped on later runs so other jobs can proceed. The persistent
+browser profile keeps a manual sign-in for later runs, but it does not solve
+CAPTCHAs automatically.
 
 For a missing link, correct the listing in the job folder, then reopen the
 attempt. For a possible submission, check the employer portal or confirmation
@@ -157,7 +163,9 @@ if that path changes. Reinstall the agent to pick up a new CLI path.
 ## Fresh checkout
 
 Use Node.js 22 or newer, npm, and a signed-in Codex CLI. From the project root,
-install the dependencies and browser and run the offline tests.
+install the dependencies and browser and run the offline tests. The tests use
+fictional data and an isolated browser profile; they do not visit a real
+employer.
 
 ```sh
 npm ci
@@ -166,6 +174,9 @@ npm test
 mkdir -p -m 700 .autojob
 codex login status
 ```
+
+Playwright MCP is included as a pinned dependency and is started automatically
+for each Codex run.
 
 A fresh checkout needs its own résumé, saved answers, and private
 `.autojob/config.json`. Use `trackerPath` for a synced file or `trackerId`
