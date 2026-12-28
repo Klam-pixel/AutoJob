@@ -2,6 +2,7 @@ import { readFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseEnv } from 'node:util';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const resumeName = 'Kyle Meister Resume.pdf';
@@ -25,11 +26,22 @@ export async function saveJson(path, data) {
   await rename(tmp, path);
 }
 
-export async function config(dir = root, env = process.env) {
+async function envFile(dir) {
+  try {
+    return parseEnv(await readFile(join(dir, '.env'), 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+}
+
+export async function config(dir = root, overrides = process.env) {
+  // Keep file credentials local to AutoJob, out of child process environments.
+  const env = { ...await envFile(dir), ...overrides };
   const privateDir = join(dir, '.autojob');
   const settings = await jsonFile(join(privateDir, 'config.json'), {});
   const csv = env.AUTOJOB_TRACKER_PATH || settings.trackerPath;
-  return {
+  const cfg = {
     dir, privateDir, jobs: join(dir, 'jobs'), resume: join(dir, resumeName),
     trackerPath: csv ? resolve(dir, csv) : null,
     trackerId: env.AUTOJOB_TRACKER_ID || settings.trackerId,
@@ -38,4 +50,7 @@ export async function config(dir = root, env = process.env) {
     answers: join(privateDir, 'answers.json'),
     profile: join(privateDir, 'browser'),
   };
+  // Omit the connection string from logs, object spreads and JSON.
+  Object.defineProperty(cfg, 'databaseUrl', { value: env.DATABASE_URL });
+  return cfg;
 }

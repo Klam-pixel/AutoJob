@@ -17,6 +17,17 @@ test('unknown or conflicting flags are rejected before a run', () => {
   }
 });
 
+test('database check rejects empty or invalid URLs without exposing credentials', () => {
+  for (const value of ['', 'https://worker:fictional-password@db.example.org/jobs']) {
+    const result = spawnSync(process.execPath, [join(root, 'src/db-check.js')], {
+      env: { DATABASE_URL: value }, encoding: 'utf8',
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /DATABASE_URL/);
+    assert.doesNotMatch(result.stdout + result.stderr, /fictional-password/);
+  }
+});
+
 test('Codex adapter provides field keys only and reads the structured decision', async t => {
   const cfg = await fixture(t);
   cfg.codex = join(cfg.dir, 'Test Planner');

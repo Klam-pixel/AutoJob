@@ -5,11 +5,23 @@ It can handle one application at a time in a visible Playwright browser on
 your Mac. Every résumé upload uses the unchanged `Kyle Meister Resume.pdf`
 beside this README. The worker never downloads résumés from Google Drive.
 
+## Environment settings
+
+AutoJob reads the optional `.env` beside `package.json` on each run. Use
+[.env.example](.env.example) as a template for a new file. Keep credentials
+in the Git-ignored `.env`. Shell values take precedence over `.env`, followed
+by `.autojob/config.json` for the tracker, model and Codex CLI settings.
+
 ## Neon tracker
 
 Muse and AutoJob share the `public.applications` table design. The schema is
 installed in Neon. The Mac worker still reads the CSV and keeps local records.
 Adding a row in Neon does not start an application.
+
+Set `DATABASE_URL` to the Neon PostgreSQL connection string in `.env` and run
+`npm run db:check` to verify access to `public.applications`. This read-only
+check returns no job rows. The CSV worker and previews work without a database
+connection.
 
 For a new database or an existing copy of the original Muse tracker, run
 [db/schema.sql](db/schema.sql) in the Neon SQL Editor. You can run it again
