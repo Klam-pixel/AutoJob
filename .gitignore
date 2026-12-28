@@ -1,0 +1,14 @@
+# Personal résumé used by the local application worker
+/Kyle Meister Resume.pdf
+
+# Private configuration, Drive preview, answers, browser profile and run history
+/.autojob/
+/jobs/
+/jobs.csv
+/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_*/
+.env
+
+# Dependencies and generated files
+node_modules/
+*.log
+.DS_Store
