@@ -4,8 +4,7 @@ import { join, isAbsolute } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config, jsonFile } from './config.js';
-import { openSource } from './source.js';
-import { checkCodex } from './worker.js';
+import { checkCodex, preview } from './worker.js';
 import { readResume } from './browser.js';
 
 const label = 'local.autojob.worker';
@@ -87,14 +86,14 @@ async function main([action, flag, ...more]) {
     launch('bootstrap', domain, plist);
     return console.log('AutoJob resumed.');
   }
-  const binary = isAbsolute(cfg.codex) ? cfg.codex : tool('/usr/bin/which', [cfg.codex]).trim();
+  const binary = !flag || isAbsolute(cfg.codex) ? cfg.codex : tool('/usr/bin/which', [cfg.codex]).trim();
   const data = {
     Label: label,
     ProgramArguments: ['/bin/bash', script, flag ?? '--dry-run'],
     WorkingDirectory: cfg.dir,
     EnvironmentVariables: {
       PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
-      CODEX_BIN: binary, HOME: homedir(),
+      CODEX_BIN: binary, HOME: homedir(), AUTOJOB_SCHEDULED: '1',
     },
     RunAtLoad: true, StartInterval: 600, LimitLoadToSessionType: 'Aqua',
     StandardOutPath: join(cfg.privateDir, 'worker.log'),
@@ -103,14 +102,21 @@ async function main([action, flag, ...more]) {
   const xml = serialize(data);
   if (action === 'print') return process.stdout.write(xml);
   if (action === 'check') return check(data);
-  if (process.env.AUTOJOB_TRACKER_PATH || process.env.AUTOJOB_TRACKER_ID || process.env.AUTOJOB_MODEL) {
-    throw Error('Save trackerPath, trackerId and model in .autojob/config.json instead of shell overrides before installing.');
+  // launchd reads project settings on each run. Never copy database credentials
+  // into the property list or validate a different tracker during installation.
+  const scheduled = await config(cfg.dir, {});
+  if (!scheduled.databaseUrl || scheduled.databaseUrl !== cfg.databaseUrl) {
+    throw Error('Set DATABASE_URL in the project .env and remove conflicting shell overrides before installing.');
   }
-  const source = await openSource(cfg, !!flag);
-  await source.load();
-  await readResume(cfg.resume);
-  checkCodex({ ...cfg, codex: binary });
-  if (flag && !Object.keys(await jsonFile(cfg.answers, {})).length) throw Error('Missing saved answers.');
+  if (scheduled.model !== cfg.model) {
+    throw Error('Save AUTOJOB_MODEL in .env or model in .autojob/config.json before installing.');
+  }
+  const report = await preview(scheduled);
+  if (flag) {
+    await readResume(cfg.resume);
+    checkCodex({ ...cfg, codex: binary });
+    if (!Object.keys(await jsonFile(cfg.answers, {})).length) throw Error('Missing saved answers.');
+  }
   await check({ ...data, ProgramArguments: ['/bin/bash', script, '--dry-run'] });
   await mkdir(base, { recursive: true });
   await mkdir(cfg.privateDir, { recursive: true, mode: 0o700 });
@@ -124,7 +130,7 @@ async function main([action, flag, ...more]) {
   await rename(staging, plist);
   launch('enable', target);
   launch('bootstrap', domain, plist);
-  console.log(`AutoJob installed (${flag ?? '--dry-run'} every 10 minutes). Source: ${source.label}`);
+  console.log(`AutoJob installed (${flag ?? '--dry-run'} every 10 minutes). Source: ${report.source}`);
 }
 
 main(process.argv.slice(2)).catch(error => {

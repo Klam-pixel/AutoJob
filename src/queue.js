@@ -1,29 +1,11 @@
-import { parse } from 'csv-parse/sync';
-import { createHash } from 'node:crypto';
-
-const columns = ['company', 'role', 'folder', 'applied_date', 'status'];
-const digest = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
-
-export function parseTracker(csv) {
-  let table;
-  try {
-    table = parse(csv, { bom: true, skip_empty_lines: true, trim: true });
-  } catch (e) {
-    throw Error(`Invalid tracker CSV at line ${e.lines ?? '?'}`);
-  }
-  const headers = table.shift()?.map(h => h.trim()) ?? [];
-  for (const key of columns) {
-    if (headers.filter(h => h === key).length !== 1) throw Error('Missing or duplicate CSV column: ' + key);
-  }
-  return table.map(row => Object.fromEntries(columns.map(key => [key, row[headers.indexOf(key)].trim()])));
-}
-
 export function webUrl(raw) {
   try {
-    const u = new URL(raw);
-    if (u.protocol !== 'https:' || u.username || u.password || !u.hostname.includes('.') ||
-        /^[\d.]+$/.test(u.hostname) || /\.(localhost|local|internal)$/.test(u.hostname)) return null;
-    return u.href;
+    const url = new URL(raw);
+    const host = url.hostname.replace(/\.$/, '');
+    if (typeof raw !== 'string' || !/^https:\/\/[^\s\\]+$/i.test(raw) ||
+        url.username || url.password || !host.includes('.') || /^[\d.]+$/.test(host) ||
+        /\.(localhost|local|internal)$/.test(host)) return null;
+    return url.href;
   } catch {
     return null;
   }
@@ -44,84 +26,54 @@ export function listingKey(link) {
   return host + u.pathname.replace(/\/+$/, '') + u.search + u.hash;
 }
 
-function fields(md, label) {
-  return (md || '').split(/\r?\n/).flatMap(line => {
-    const parts = line.replace(/^\s*(?:[-*+]\s+)?/, '').replaceAll('**', '')
-      .match(/^([^:]+):\s*(.*)$/);
-    return parts && label.test(parts[1].trim()) ? [parts[2].trim()] : [];
-  });
+export function jobFromRow(row) {
+  // Keep the exact stored value for the worker's guarded updates.
+  const url = webUrl(row.job_url) ? row.job_url : null;
+  return {
+    id: String(row.id), company: row.company, role: row.role, location: row.location || '',
+    folder: row.folder, url, posting: url && listingKey(url), jobKey: row.job_key,
+  };
 }
 
-export function parseDescription(md) {
-  const entries = fields(md, /^listing( link)?$/i);
-  const urls = entries.map(value => {
-    const raw = value.match(/^\[[^\]]*\]\(([^)\s]+)\)$/)?.[1] ?? value.replace(/^<([^>]+)>$/, '$1');
-    return /\s/.test(raw) ? null : webUrl(raw);
-  });
-  const location = fields(md, /^location$/i)[0] ?? '';
-  if (!md) return { reason: 'Missing or ambiguous job_description.md' };
-  if (!urls.length || urls.some(u => !u)) return { reason: 'Missing or invalid listing link' };
-  if (new Set(urls.map(listingKey)).size !== 1) return { reason: 'Conflicting listing links' };
-  return { location, url: urls[0], posting: listingKey(urls[0]) };
+function duplicate(job, prior) {
+  return job.id === prior.id || (job.posting && job.posting === prior.posting) ||
+    (job.jobKey && job.jobKey === prior.jobKey) || (job.folder && job.folder === prior.folder);
 }
 
-function datePrefix(folder) {
-  const prefix = folder.match(/^(\d{4}-\d{2}-\d{2})_/)?.[1];
-  if (!prefix || !Number.isFinite(Date.parse(prefix))) return '';
-  return new Date(prefix).toISOString().startsWith(prefix) ? prefix : '';
-}
-
-const pending = row => row.status === 'Not applied' && !row.applied_date;
-const same = (a, b) => a.id === b.id || a.rowKey === b.rowKey ||
-  (a.posting && a.posting === b.posting);
-
-export async function queue(source, records = []) {
-  const { csv, folders } = await source.load();
-  const rows = parseTracker(csv);
-  const history = rows.filter(r => !pending(r));
-  const todo = rows.filter(pending).sort((a, b) => datePrefix(b.folder).localeCompare(datePrefix(a.folder)));
-  const seen = records.filter(r => !r.reopenedAt);
-  const items = [];
-  for (const row of todo) {
-    const { company, role, folder } = row;
-    const rowKey = digest([company, role, folder]);
-    const matches = folders.filter(f => folder && f.name === folder);
-    const match = matches.length === 1 ? matches[0] : null;
-    const job = { id: match?.id ?? 'row:' + rowKey, rowKey, company, role, folder };
-    let reason, skip;
-    if (folder && history.some(r => r.folder === folder)) {
-      skip = 'Folder already in tracker history';
-    } else if (!company || !role) {
-      reason = 'Missing company or role';
-    } else if (!match) {
-      reason = 'Missing or ambiguous job folder';
-    } else {
-      const details = parseDescription(await source.description(match));
-      reason = details.reason;
-      if (!reason) Object.assign(job, details);
-    }
-    const prior = seen.find(r => same(r, job));
-    if (prior) skip = 'Already ' + (prior.outcome ?? 'queued or active');
-    if (!skip && !reason && history.some(r =>
-      r.company.toLowerCase() === company.toLowerCase() && r.role.toLowerCase() === role.toLowerCase())) {
-      reason = 'Same company and role already in tracker history';
-    }
-    const status = skip ? 'skipped' : reason ? 'needs-review' : 'ready';
-    items.push({ job, status, reason: skip ?? reason });
-    if (!skip) seen.push(job);
+function problem(job, history) {
+  if (!job.company.trim() || !job.role.trim()) return 'Missing company or role.';
+  if (!job.url) return 'Missing or invalid HTTPS listing in job_url.';
+  if (history.some(other => duplicate(job, other))) return 'Duplicate posting or previous application attempt.';
+  if (history.some(other => !other.posting &&
+      other.company?.toLowerCase() === job.company.toLowerCase() &&
+      other.role?.toLowerCase() === job.role.toLowerCase())) {
+    return 'Same company and role in application history without a verifiable link.';
   }
-  return { source: source.label, total: rows.length, history: history.length, items,
-    next: items.find(item => item.status !== 'skipped') ?? null };
 }
 
-// Re-read the row and its listing immediately before the only permitted submit.
-export async function stillCurrent(source, job) {
-  const { csv, folders } = await source.load();
-  const matches = parseTracker(csv).filter(row => row.folder === job.folder);
-  const row = matches[0];
-  if (matches.length !== 1 || !pending(row) || row.company !== job.company || row.role !== job.role) return false;
-  const found = folders.filter(f => f.name === job.folder);
-  if (found.length !== 1 || found[0].id !== job.id) return false;
-  const current = parseDescription(await source.description(found[0]));
-  return current.posting === job.posting && current.location === job.location;
+// Project only the fields used to check identity, eligibility and ordering.
+// Keep this SELECT independent from the locking claim in db/claim-next.sql.
+export async function queue(db, records) {
+  const { rows } = await db.query(`
+    SELECT id::text AS id, company, role, location, folder, job_url, job_key, automation_status,
+           status = 'saved' AND applied_date IS NULL AND submitted_at IS NULL AS pending
+    FROM public.applications
+    ORDER BY priority DESC, created_at DESC, applications.id DESC`);
+  const seen = records.filter(r => !r.reopenedAt);
+  const idle = [], queued = [];
+  for (const row of rows) {
+    const job = jobFromRow(row);
+    if (row.pending && row.automation_status === 'queued') queued.push(job);
+    else if (row.pending && row.automation_status === 'idle') idle.push(job);
+    else seen.push(job);
+  }
+  const items = queued.map(job => {
+    const reason = problem(job, seen);
+    seen.push(job);
+    return { job, status: reason ? 'needs-review' : 'ready', reason };
+  });
+  return {
+    source: 'Neon • public.applications', total: rows.length,
+    history: rows.length - idle.length - items.length, idle, items, next: items[0] ?? null,
+  };
 }

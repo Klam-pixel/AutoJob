@@ -18,4 +18,6 @@ SET automation_status = 'processing',
     last_error = NULL
 FROM candidate
 WHERE a.id = candidate.id
-RETURNING a.*;
+RETURNING a.id::text, a.company, a.role, a.location, a.folder, a.job_url, a.job_key,
+          a.status, a.automation_status, a.attempt_count, a.attempt_id, a.claimed_at,
+          a.last_error, a.updated_at::text AS revision;

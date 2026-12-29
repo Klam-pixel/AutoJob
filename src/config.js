@@ -1,6 +1,6 @@
 import { readFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { resolve, join, dirname } from 'node:path';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseEnv } from 'node:util';
 
@@ -37,16 +37,16 @@ async function envFile(dir) {
 
 export async function config(dir = root, overrides = process.env) {
   // Keep file credentials local to AutoJob, out of child process environments.
-  const env = { ...await envFile(dir), ...overrides };
+  const file = await envFile(dir);
+  // Scheduled runs use the project settings checked at installation, even if
+  // launchd has inherited a shell override for a different database.
+  const env = overrides.AUTOJOB_SCHEDULED === '1' ? file : { ...file, ...overrides };
   const privateDir = join(dir, '.autojob');
   const settings = await jsonFile(join(privateDir, 'config.json'), {});
-  const csv = env.AUTOJOB_TRACKER_PATH || settings.trackerPath;
   const cfg = {
     dir, privateDir, jobs: join(dir, 'jobs'), resume: join(dir, resumeName),
-    trackerPath: csv ? resolve(dir, csv) : null,
-    trackerId: env.AUTOJOB_TRACKER_ID || settings.trackerId,
     model: env.AUTOJOB_MODEL || settings.model,
-    codex: env.CODEX_BIN || settings.codex || 'codex',
+    codex: overrides.CODEX_BIN || env.CODEX_BIN || settings.codex || 'codex',
     answers: join(privateDir, 'answers.json'),
     profile: join(privateDir, 'browser'),
   };

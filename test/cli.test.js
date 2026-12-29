@@ -17,10 +17,21 @@ const job = {
 };
 
 test('unknown or conflicting flags are rejected before a run', () => {
-  for (const args of [['--watch','--aply'], ['--apply','--dry-run'], ['--reopen','not-a-job'], ['--run']]) {
-    const result = spawnSync(script, args, { encoding:'utf8' });
+  for (const args of [['--watch','--aply'], ['--apply','--dry-run'], ['--reopen','not-a-job'], ['--run'],
+    ['--queue'], ['--queue','-1'], ['--queue','3','--apply'], ['--queue','1','https://jobs.example.org','--apply']]) {
+    const result = spawnSync(script, args, { encoding:'utf8', env: { ...process.env, DATABASE_URL: '' } });
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /AutoJob/);
+    assert.match(result.stderr, /Invalid arguments/);
+  }
+});
+
+test('preview, live and review commands require a database and never fall back to files', () => {
+  for (const mode of ['--dry-run', '--apply', '--review']) {
+    const result = spawnSync(script, [mode], {
+      encoding: 'utf8', env: { ...process.env, DATABASE_URL: '', AUTOJOB_SCHEDULED: '0' },
+    });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /DATABASE_URL/);
   }
 });
 
@@ -41,12 +52,19 @@ test('worker re-exports the Codex availability check', () => {
 
 test('Codex adapter configures Playwright MCP, passes saved answers and validates the outcome', async t => {
   const cfg = await fixture(t);
+  const previous = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = 'postgresql://worker:fake@db.example.org/jobs';
+  t.after(() => {
+    if (previous === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = previous;
+  });
   cfg.codex = join(cfg.dir, 'Test Codex');
   cfg.model = 'test-model';
   await writeFile(cfg.codex, `#!/usr/bin/env node
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const args = process.argv.slice(2);
+assert.equal(process.env.DATABASE_URL, undefined);
 const expectedProfile = ${JSON.stringify(cfg.profile)};
 const expectedResume = ${JSON.stringify(cfg.resume)};
 assert.equal(args[0], 'exec');
@@ -132,10 +150,12 @@ fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], JSON.stringify
 test('agent defaults to preview with a ten-minute interval and explicit paths',
   { skip:process.platform !== 'darwin' }, () => {
     const xml = execFileSync(process.execPath, [join(root,'src/agent.js'),'print'],
-      { env:{ ...process.env, CODEX_BIN:'/example/Codex CLI' } });
+      { env:{ ...process.env, DATABASE_URL:'postgresql://worker:fake@db.example.org/jobs', CODEX_BIN:'/example/Codex CLI' } });
     const plist = JSON.parse(execFileSync('/usr/bin/plutil', ['-convert','json','-o','-','--','-'],{ input:xml }));
     assert.deepEqual(plist.ProgramArguments, ['/bin/bash',script,'--dry-run']);
     assert.equal(plist.StartInterval, 600);
     assert.equal(plist.EnvironmentVariables.CODEX_BIN, '/example/Codex CLI');
+    assert.equal(plist.EnvironmentVariables.DATABASE_URL, undefined);
+    assert.equal(plist.EnvironmentVariables.AUTOJOB_SCHEDULED, '1');
     assert.match(plist.EnvironmentVariables.PATH, /\/opt\/homebrew\/bin/);
   });

@@ -1,7 +1,6 @@
 import lockfile from 'proper-lockfile';
 import { join } from 'node:path';
 import { mkdir, readdir, unlink } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
 import { jsonFile, saveJson } from './config.js';
 
 const archives = ['done', 'needs-review', 'failed'];
@@ -46,7 +45,7 @@ export async function records(dir) {
 export const active = dir => jsonFile(activePath(dir), null);
 
 export async function claim(dir, job) {
-  const entry = { ...job, attempt: randomUUID(), startedAt: new Date().toISOString(), phase: 'preparing' };
+  const entry = { ...job, startedAt: new Date().toISOString(), phase: 'preparing' };
   await saveJson(activePath(dir), entry);
   return entry;
 }
@@ -69,53 +68,61 @@ async function append(dir, entry) {
   await saveJson(path, [...rows, entry]);
 }
 
-export async function finish(dir, job, result) {
+// Write the evidence first. If Neon is unavailable, leave the journal in place
+// so the next run only synchronizes the result and never repeats the browser run.
+async function commit(dir, job, entry, sync) {
+  const matched = job.tracker !== 'neon' || await sync(job, entry);
+  await unlink(activePath(dir));
+  if (!matched) return {
+    ...entry, outcome: 'needs-review', reason: 'Neon attempt changed. Local result saved.',
+    nextAction: 'Compare the archived result with Neon and the employer portal before any retry.',
+  };
+  return entry;
+}
+
+export async function finish(dir, job, result, sync) {
   const current = await active(dir);
-  if (current?.attempt !== job.attempt) throw Error('Active claim changed. Check jobs/in-progress.json.');
+  if (current?.attempt !== job.attempt || current.id !== job.id) {
+    throw Error('Active claim changed. Check jobs/in-progress.json.');
+  }
   if (!archives.includes(result.outcome) || (result.outcome === 'done' &&
       (current.phase !== 'submitting' || !result.confirmation))) throw Error('Invalid application result.');
   const { phase, ...fields } = current;
   const entry = { ...fields, ...result, finishedAt: new Date().toISOString() };
   await append(dir, entry);
-  await unlink(activePath(dir));
-  return entry;
+  return commit(dir, current, entry, sync);
 }
 
-export async function reconcile(dir, history) {
+export async function reconcile(dir, history, sync) {
   const job = await active(dir);
   if (!job) return null;
   if (!job.id || !job.attempt) throw Error('Invalid active job. Check jobs/in-progress.json.');
-  if (history.some(r => r.attempt === job.attempt)) {
-    await unlink(activePath(dir));
-    return { outcome: 'recovered', reason: 'Cleared a previously archived claim.' };
+  const archived = history.find(r => r.attempt === job.attempt && r.id === job.id);
+  if (archived) {
+    const result = await commit(dir, job, archived, sync);
+    if (result !== archived) return result;
+    return { outcome: 'recovered', reason: 'Recovered a previously archived result.', attempt: job.attempt };
   }
   return finish(dir, job, {
     outcome: 'needs-review',
     reason: job.phase === 'submitting' ? 'Submission interrupted. Outcome unknown.' : 'Interrupted worker.',
     nextAction: 'Check the employer portal for an existing submission before reopening.',
-  });
+  }, sync);
 }
 
-// Preserve the original record. A new attempt always gets a different UUID.
-export async function resolveReview(dir, attempt, done) {
-  return exclusive(dir, async () => {
-    const history = await records(dir);
-    if (history.some(r => r.outcome === 'done' && r.attempt === attempt)) throw Error('Already confirmed.');
-    for (const type of ['needs-review', 'failed']) {
-      for (const path of await files(dir, type)) {
-        const rows = await jsonFile(path);
-        const row = rows.find(r => r.attempt === attempt && !r.reopenedAt);
-        if (!row) continue;
-        if (done) {
-          await append(dir, { ...row, outcome: 'done', confirmation: 'Confirmed manually by user',
-            finishedAt: new Date().toISOString() });
-        } else {
-          row.reopenedAt = new Date().toISOString();
-          await saveJson(path, rows);
-        }
-        return { outcome: done ? 'confirmed' : 'reopened', company: row.company, role: row.role };
-      }
+// Called under the worker lock after resolving the matching Neon attempt.
+export async function recordResolution(dir, entry, done) {
+  if (done) {
+    return append(dir, { ...entry, outcome: 'done', confirmation: 'Confirmed manually by user',
+      finishedAt: new Date().toISOString() });
+  }
+  for (const type of ['needs-review', 'failed']) {
+    for (const path of await files(dir, type)) {
+      const rows = await jsonFile(path);
+      const row = rows.find(r => r.attempt === entry.attempt && !r.reopenedAt);
+      if (!row) continue;
+      row.reopenedAt = new Date().toISOString();
+      return saveJson(path, rows);
     }
-    throw Error('No unresolved attempt with that ID.');
-  });
+  }
 }

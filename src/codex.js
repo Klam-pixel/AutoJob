@@ -18,9 +18,14 @@ const outcomeSchema = object({
 const OUTCOMES = ['done', 'needs-review', 'failed'];
 const unavailable = 'Codex could not produce an application result. Check CODEX_BIN, sign-in and the selected model.';
 
+function runnerEnv() {
+  const { DATABASE_URL, ...env } = process.env;
+  return env;
+}
+
 export function checkCodex(cfg) {
   try {
-    execFileSync(cfg.codex, ['login', 'status'], { timeout: 15000, stdio: 'pipe' });
+    execFileSync(cfg.codex, ['login', 'status'], { env: runnerEnv(), timeout: 15000, stdio: 'pipe' });
   } catch {
     throw Error('Codex CLI unavailable or signed out. Check CODEX_BIN and codex login status.');
   }
@@ -49,7 +54,7 @@ export function parseOutcome(raw) {
 function execute(binary, args, input, cwd) {
   return new Promise((resolve, reject) => {
     const child = execFile(binary, args, {
-      cwd, timeout: 600000, maxBuffer: 2e6, killSignal: 'SIGKILL',
+      cwd, env: runnerEnv(), timeout: 600000, maxBuffer: 2e6, killSignal: 'SIGKILL',
     }, error => {
       if (error) reject(Error(unavailable));
       else resolve();

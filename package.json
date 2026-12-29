@@ -11,13 +11,10 @@
     "test": "node --test test/*.test.js",
     "db:check": "node src/db-check.js",
     "browser:install": "playwright install chromium",
-    "drive:login": "node src/drive-login.js",
     "agent": "node src/agent.js"
   },
   "dependencies": {
     "@playwright/mcp": "0.0.88",
-    "csv-parse": "7.0.3",
-    "google-auth-library": "11.4.1",
     "pdf-lib": "1.17.1",
     "pg": "8.23.1",
     "playwright": "1.66.1",

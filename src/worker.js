@@ -1,94 +1,141 @@
-import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { lstat, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, join } from 'node:path';
 import { jsonFile } from './config.js';
-import { queue, stillCurrent } from './queue.js';
-import { active, records, exclusive, claim, submitting, finish, reconcile } from './records.js';
+import { withDatabase } from './database.js';
+import { queue } from './queue.js';
+import { active, records, exclusive, claim, submitting, finish, reconcile, recordResolution } from './records.js';
 import { readResume } from './browser.js';
-import { openSource } from './source.js';
-import { applyWithCodex, checkCodex } from './codex.js';
+import { claimNext, queueJob, startSubmission, saveOutcome, reviewRows, resolveAttempt } from './source.js';
+import { applyWithCodex, checkCodex, parseOutcome } from './codex.js';
 
 export { checkCodex };
 
-export async function preview(cfg) {
-  const source = await openSource(cfg);
-  const history = await records(cfg.jobs);
-  const current = await active(cfg.jobs);
-  if (current) history.push(current);
-  return queue(source, history);
+export function preview(cfg, { db } = {}) {
+  return withDatabase(cfg, async tracker => {
+    const history = await records(cfg.jobs);
+    const current = await active(cfg.jobs);
+    if (current) history.push(current);
+    return queue(tracker, history);
+  }, db);
 }
 
-export async function application(cfg, options = {}) {
-  const source = options.source ?? await openSource(cfg, true);
-  if (source.snapshot) throw Error('A snapshot cannot be used for applications.');
-  return exclusive(cfg.jobs, async () => {
-    const history = await records(cfg.jobs);
-    const recovered = await reconcile(cfg.jobs, history);
-    if (recovered) return recovered;
-    const { next } = await queue(source, history);
-    if (!next) return { outcome: 'idle' };
-    const resume = await readResume(cfg.resume);
-    let answers;
-    if (next.status === 'ready') {
-      answers = await jsonFile(cfg.answers, {});
-      if (!answers || typeof answers !== 'object' || Array.isArray(answers) ||
-          !Object.values(answers).some(v => typeof v === 'string' && v.trim())) {
-        throw Error('Add your saved answers to .autojob/answers.json before applying. No job claimed.');
-      }
-      if (!options.runner) checkCodex(cfg);
-    }
-    const job = await claim(cfg.jobs, next.job);
-    if (next.status === 'needs-review') {
-      return finish(cfg.jobs, job, { outcome: 'needs-review', reason: next.reason,
-        nextAction: 'Verify the tracker and supply a unique job folder and listing link.' });
-    }
-    let coverLetter = null;
-    let started = false;
-    let result;
+export function enqueue(cfg, id, link, { db } = {}) {
+  return withDatabase(cfg, async tracker => {
     try {
-      if (!await stillCurrent(source, job)) {
-        result = {
-          outcome: 'needs-review',
-          reason: 'Tracker or listing changed before submission.',
-          nextAction: 'Check the tracker row and listing, then reopen the job if it is still correct.',
-        };
-      } else {
-        let letter;
-        try {
-          letter = await source.letter({ id: job.id, name: job.folder });
-        } catch {
-          result = {
-            outcome: 'needs-review',
-            reason: 'Could not read the job cover letter.',
-            nextAction: 'Check the job folder and Drive access, then reopen the job.',
-          };
-        }
-        if (!result && Buffer.isBuffer(letter) && letter.subarray(0, 5).equals(Buffer.from('%PDF-'))) {
-          const dir = resolve(cfg.privateDir, 'cover-letters');
-          await mkdir(dir, { recursive: true, mode: 0o700 });
-          const path = resolve(dir, `${job.attempt}.pdf`);
-          await writeFile(path, letter, { flag: 'wx', mode: 0o600 });
-          coverLetter = path;
-        }
-        if (!result) {
-          await submitting(cfg.jobs, job);
-          started = true;
-          const runner = options.runner ?? applyWithCodex;
-          result = await runner(cfg, { job, answers, resume: cfg.resume, coverLetter });
-        }
-      }
+      return await queueJob(tracker, id, link);
     } catch (error) {
-      const reason = error?.message?.startsWith('Codex could not') ? error.message
-        : `Could not safely complete the application (${error?.name}).`;
-      result = {
-        outcome: 'needs-review',
-        reason,
-        nextAction: started
-          ? 'Check the employer portal or confirmation email before any retry.'
-          : 'Inspect the listing and application manually.',
-      };
-    } finally {
-      if (coverLetter) await rm(coverLetter, { force: true });
+      if (error.code === '23505') throw Error('A job with this posting key already exists in Neon.');
+      throw error;
     }
-    return finish(cfg.jobs, job, result);
-  });
+  }, db);
+}
+
+export async function review(cfg, { db } = {}) {
+  const rows = await withDatabase(cfg, reviewRows, db);
+  const history = await records(cfg.jobs);
+  const done = new Set(history.filter(r => r.outcome === 'done').map(r => r.attempt));
+  const local = history.filter(r => !r.reopenedAt && !done.has(r.attempt));
+  const remote = new Set(rows.map(r => r.attempt));
+  return [...rows, ...local.filter(r => r.tracker !== 'neon' && !remote.has(r.attempt))];
+}
+
+export function resolveReview(cfg, attempt, done, { db } = {}) {
+  return withDatabase(cfg, tracker => exclusive(cfg.jobs, async () => {
+    if ((await active(cfg.jobs))?.attempt === attempt) {
+      throw Error('A local attempt needs recovery. Run --apply once to reconcile it first.');
+    }
+    const history = await records(cfg.jobs);
+    const confirmed = history.some(r => r.attempt === attempt && r.outcome === 'done');
+    if (confirmed && !done) throw Error('Already confirmed.');
+    const local = history.find(r => r.attempt === attempt && !r.reopenedAt);
+    const remote = (await reviewRows(tracker)).find(row => row.attempt === attempt);
+    if (remote) await resolveAttempt(tracker, remote, done);
+    else if (!local || local.tracker === 'neon') throw Error('No matching unresolved Neon attempt.');
+    const row = local ?? remote;
+    if (!confirmed) await recordResolution(cfg.jobs, row, done);
+    return { outcome: done ? 'confirmed' : 'reopened', company: row.company, role: row.role };
+  }), db);
+}
+
+// A database folder is only a name, never an arbitrary path or download URL.
+async function stageLetter(cfg, job) {
+  const { folder } = job;
+  if (!folder || folder.startsWith('.') || folder !== basename(folder)) return null;
+  const dir = join(cfg.dir, folder);
+  let files;
+  try {
+    if (!(await lstat(dir)).isDirectory()) return null;
+    files = await readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const matches = files.filter(f => f.isFile() && /(?:^|\s)cover letter\.pdf$/i.test(f.name));
+  if (matches.length !== 1) return null;
+  const letter = await readFile(join(dir, matches[0].name));
+  if (letter.subarray(0, 5).toString() !== '%PDF-') return null;
+  const staging = join(cfg.privateDir, 'cover-letters');
+  await mkdir(staging, { recursive: true, mode: 0o700 });
+  const path = join(staging, job.attempt + '.pdf');
+  await writeFile(path, letter, { flag: 'wx', mode: 0o600 });
+  return path;
+}
+
+const needsReview = reason => ({
+  outcome: 'needs-review', reason,
+  nextAction: 'Verify the job in Neon and check for an existing submission before reopening.',
+});
+
+async function run(cfg, db, runner) {
+  const history = await records(cfg.jobs);
+  const sync = (job, entry) => saveOutcome(db, job, entry);
+  const recovered = await reconcile(cfg.jobs, history, sync);
+  if (recovered) return recovered;
+
+  const { next, items } = await queue(db, history);
+  if (!next) return { outcome: 'idle', reason: 'No eligible Neon jobs. Preview saved jobs and use --queue ID [URL].' };
+  let resume, answers;
+  if (next.status === 'ready') {
+    resume = await readResume(cfg.resume);
+    answers = await jsonFile(cfg.answers, {});
+    if (!answers || typeof answers !== 'object' || Array.isArray(answers) ||
+        !Object.values(answers).some(v => typeof v === 'string' && v.trim())) {
+      throw Error('Add your saved answers to .autojob/answers.json before applying. No job claimed.');
+    }
+    if (!runner) checkCodex(cfg);
+  }
+
+  const claimed = await claimNext(db);
+  if (!claimed) return { outcome: 'idle', reason: 'No queued job available to claim.' };
+  const job = await claim(cfg.jobs, claimed);
+  const item = items.find(i => i.job.id === job.id);
+  if (!item || !Object.keys(item.job).every(key => item.job[key] === job[key])) {
+    return finish(cfg.jobs, job, needsReview('Job changed during the claim.'), sync);
+  }
+  if (item.reason) return finish(cfg.jobs, job, needsReview(item.reason), sync);
+
+  let coverLetter, result;
+  try {
+    coverLetter = await stageLetter(cfg, job);
+    if (!resume || !resume.equals(await readFile(cfg.resume))) {
+      result = needsReview('Résumé or job changed before submission.');
+    } else if (!await startSubmission(db, job)) {
+      result = needsReview('Neon job or claim changed before submission.');
+    } else {
+      await submitting(cfg.jobs, job);
+      const execute = runner ?? applyWithCodex;
+      result = parseOutcome(await execute(cfg, { job, answers, resume: cfg.resume, coverLetter }));
+    }
+  } catch (error) {
+    result = needsReview(error?.code === '23505' ? 'Another job already has this posting key.'
+      : error?.message?.startsWith('Codex could not') ? error.message
+      : 'Could not safely complete the application. Check the employer portal before retrying.');
+  } finally {
+    if (coverLetter) await rm(coverLetter, { force: true });
+  }
+  return finish(cfg.jobs, job, result, sync);
+}
+
+export function application(cfg, { db, runner } = {}) {
+  return withDatabase(cfg, tracker => exclusive(cfg.jobs, () => run(cfg, tracker, runner)), db);
 }
